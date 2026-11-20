@@ -9,6 +9,9 @@ Actualización 07/11/2026
   conserva su historial de ventas.
 - Se corrigió la navegación silenciosa al control de gastos: ya no depende de
   que el botón conserve la clase visual "active".
+- Se agregaron permisos administrativos para las colecciones gastos,
+  comprobantesGasto y conceptosGasto.
+- Se incluye storage.rules para evidencias PDF/JPG/PNG/WebP de hasta 10 MB.
 
 - Nueva pantalla "Clientes registrados" con búsqueda, datos de contacto,
   cantidad de compras, total comprado y fecha de última compra.

@@ -13,7 +13,7 @@ service cloud.firestore {
     function validRole() {
       return signedIn() &&
         userProfile().data.activo != false &&
-        userProfile().data.rol in ['admin', 'vendedor'];
+        userProfile().data.rol in ['admin', 'vendedor', 'vendor'];
     }
 
     function isAdmin() {
@@ -35,6 +35,22 @@ service cloud.firestore {
       allow create: if validRole();
       allow update: if isAdmin();
       allow delete: if isAdmin();
+    }
+
+    // Control de gastos: solo los administradores pueden consultar
+    // o modificar información financiera.
+    match /gastos/{gastoId} {
+      allow read, create, update, delete: if isAdmin();
+    }
+
+    // Metadatos del comprobante (URL, tipo, nombre y ruta en Storage).
+    match /comprobantesGasto/{gastoId} {
+      allow read, create, update, delete: if isAdmin();
+    }
+
+    // Catálogo de conceptos personalizados para gastos.
+    match /conceptosGasto/{conceptoId} {
+      allow read, create, update, delete: if isAdmin();
     }
   }
 }

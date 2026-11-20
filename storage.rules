@@ -1,0 +1,42 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userProfile() {
+      return firestore.get(
+        /databases/(default)/documents/usuarios/$(request.auth.uid)
+      );
+    }
+
+    function isAdmin() {
+      return signedIn() &&
+        userProfile().data.activo != false &&
+        userProfile().data.rol == 'admin';
+    }
+
+    // Evidencias de gastos: PDF o imagen, máximo 10 MB.
+    match /comprobantes-gastos/{gastoId}/{archivo} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin() &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        request.resource.contentType.matches(
+          'application/pdf|image/jpeg|image/png|image/webp'
+        );
+      allow delete: if isAdmin();
+    }
+
+    // Conserva el funcionamiento del módulo de perfiles de usuario.
+    match /perfiles/{usuarioId}/{archivo} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin() &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches(
+          'image/jpeg|image/png|image/webp'
+        );
+    }
+  }
+}
