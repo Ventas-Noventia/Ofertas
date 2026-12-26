@@ -690,9 +690,10 @@ button.primary.card-quick-pay {
     flex-wrap: nowrap;
     gap: 8px;
 }
-#estadoConexion{
-  display: none;
-}
+.resumen-acceso {display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;margin:12px 0;background:#edf7f7;color:#164955;border-radius:12px;font-size:14px;line-height:1.5}
+.resumen-acceso [role=status] {flex:1 1 260px}
+.resumen-acceso .fallo-lectura {color:#972623;font-weight:700}
+#estadoFiltros {font-weight:600}
 
 .card-head {
     display: flex;
@@ -2756,4 +2757,11 @@ body.menu-open { overflow: auto; }
 .toolbar-payments{grid-template-columns:minmax(230px,1fr) repeat(5,minmax(130px,190px))}
 @media(max-width:1200px){.toolbar-payments{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:700px){.toolbar-payments{grid-template-columns:1fr}}
-button.danger.card-delete.admin-order-action{display:none}
+#modalEliminados {width:min(92vw,800px);max-height:85vh;overflow:auto;padding:22px;color:#173f49}
+#modalEliminados .dialog-head {display:flex;align-items:center;justify-content:space-between;gap:10px}
+#buscarEliminados {width:100%}
+#listaEliminados details {border:1px solid #d1e2e3;border-radius:12px;margin:10px 0;padding:14px;overflow-wrap:anywhere}
+#listaEliminados summary {cursor:pointer;font-weight:700}
+#listaEliminados summary small {display:block;font-weight:400;margin-top:6px;color:#536774}
+#listaEliminados pre {white-space:pre-wrap;font-size:13px}
+#waColumnCancelado {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:12px}

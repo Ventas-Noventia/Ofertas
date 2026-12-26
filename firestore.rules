@@ -25,8 +25,83 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // Las operaciones de venta agregan movimientos sin sobrescribir los anteriores.
+    function agregaUno(campo) {
+      let anterior = resource.data.get(campo, []);
+      let antes = anterior is list ? anterior : [];
+      let despues = request.resource.data.get(campo, []);
+      return despues is list && despues.size() == antes.size() + 1 &&
+        despues == antes.concat([despues[antes.size()]]);
+    }
+
+    function conservaAnticipo() {
+      let pagos = request.resource.data.pagos;
+      return !(resource.data.get('pagos', null) is list) &&
+        resource.data.get('montoApartado', 0) > 0 &&
+        pagos is list && pagos.size() == 2 &&
+        pagos[0].id == 'pago-anterior' &&
+        pagos[0].monto == resource.data.montoApartado;
+    }
+
+    function registraPago(campos) {
+      return campos.hasOnly(['pagos', 'estatusPago', 'montoApartado', 'metodoPago',
+          'fechaPago', 'actualizadoEn', 'ultimaActualizacion', 'historial']) &&
+        (agregaUno('pagos') || conservaAnticipo()) &&
+        request.resource.data.pagos[request.resource.data.pagos.size() - 1].monto > 0;
+    }
+
+    function operacionVenta() {
+      let nuevo = request.resource.data;
+      let campos = nuevo.diff(resource.data).affectedKeys();
+      return resource.data.eliminado == false &&
+        resource.data.get('cancelado', false) == false &&
+        !(resource.data.estado in ['CANCELADO', 'CANCELADA', 'cancelado']) &&
+        resource.data.get('estadoWhatsapp', '') != 'cancelado' &&
+        nuevo.estado in ['EN_PROCESO','CLASIFICADO','ENVIADO','CON_REPARTIDOR','ENTREGADO','FINALIZADO','CON_DEVOLUCION'] &&
+        nuevo.get('estadoWhatsapp', null) in [null, '', 'confirmar','pendiente_preparacion','preparado','listo','finalizado'] &&
+        agregaUno('historial') && (
+          (resource.data.estado != 'FINALIZADO' && (
+            registraPago(campos) ||
+            campos.hasOnly(['estado','estadoWhatsapp','finalizadoEn','actualizadoEn','historial'])
+          )) ||
+          (nuevo.estado == 'CON_DEVOLUCION' && agregaUno('devoluciones') &&
+            campos.hasOnly(['devoluciones','estado','estatusPago','actualizadoEn','historial']))
+        );
+    }
+
     match /surtidos/{surtidoId} {
-      allow read, create, update: if validRole();
+      allow read: if isAdmin() || (validRole() && resource.data.eliminado == false);
+      allow create: if validRole() && request.resource.data.eliminado == false &&
+        (isAdmin() || (
+          request.resource.data.estado in ['EN_PROCESO','ENVIADO','CLASIFICADO','ENTREGADO','FINALIZADO'] &&
+          request.resource.data.get('estadoWhatsapp', null) in [null, 'confirmar'] &&
+          request.resource.data.get('cancelado', false) == false &&
+          !request.resource.data.keys().hasAny(['motivoCancelacion','fechaCancelacion','canceladoEn','eliminadoEn','motivoEliminacion'])
+        ));
+      // Incluso un admin de la aplicación pierde la escritura al archivar.
+      allow update: if validRole() && resource.data.get('eliminado', false) != true &&
+        (isAdmin() || operacionVenta());
+      allow delete: if false;
+    }
+
+    match /solicitudes_whatsapp/{id} {
+      function operacionWhatsapp() {
+        let nuevo = request.resource.data;
+        let campos = nuevo.diff(resource.data).affectedKeys();
+        return resource.data.get('cancelado', false) == false &&
+          resource.data.estado != 'cancelado' &&
+          nuevo.estado in ['confirmar','pendiente_preparacion','preparado','listo','finalizado'] &&
+          agregaUno('historial') && (registraPago(campos) ||
+            campos.hasOnly(['estado','fechaConfirmacion','fechaPreparado','fechaListo',
+              'fechaFinalizado','ultimaActualizacion','historial','ultimaComunicacion',
+              'responsable','responsableUid','responsablePreparacion','responsablePreparacionUid',
+              'fechaAtencion','incidenciaActiva','incidenciaMotivo','incidenciaObservaciones',
+              'incidenciaReportadaPor','incidenciaReportadaPorUid','fechaIncidencia']));
+      }
+      allow read: if validRole();
+      allow create: if validRole() && request.resource.data.estado == 'confirmar' &&
+        request.resource.data.get('cancelado', false) == false;
+      allow update: if validRole() && (isAdmin() || operacionWhatsapp());
       allow delete: if false;
     }
 

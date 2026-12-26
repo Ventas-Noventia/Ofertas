@@ -1,6 +1,6 @@
 import { firebaseConfig } from "./firebase-config.js";
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-app.js";
-import { getFirestore, collection, doc, getDoc, onSnapshot, orderBy, query, writeBatch, arrayUnion, serverTimestamp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-firestore.js";
+import { getFirestore, collection, doc, getDoc, onSnapshot, where, query, writeBatch, arrayUnion, serverTimestamp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-firestore.js";
 import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-auth.js";
 
 const firebaseApp = initializeApp(firebaseConfig);
@@ -30,7 +30,7 @@ function totalProductosPedido(pedido) {
 }
 function pagosPedido(pedido) {
   if (Array.isArray(pedido.pagos)) return pedido.pagos;
-  return Number(pedido.montoApartado || 0) > 0 ? [{ monto: Number(pedido.montoApartado) }] : [];
+  return Number(pedido.montoApartado || 0) > 0 ? [{ id: "pago-anterior", monto: Number(pedido.montoApartado), metodo: pedido.metodoPago || "", fecha: pedido.fechaPago || pedido.fechaPedido || "" }] : [];
 }
 function totalPagado(pedido) { return pagosPedido(pedido).reduce((suma, pago) => suma + Number(pago.monto || 0), 0); }
 function importeDevoluciones(pedido) {
@@ -68,18 +68,23 @@ function tablaProductos(productos) {
   </tbody></table>`;
 }
 
+function pedidoCerrado(p) {
+  return p.cancelado === true || ["CANCELADO","FINALIZADO"].includes(p.estado) || p.estadoWhatsapp === "cancelado";
+}
 function pedidosSeleccionadosActivos() {
-  return pedidos.filter(p => seleccionados.has(p.idFirestore) && p.estado !== "FINALIZADO" && p.eliminado !== true);
+  return pedidos.filter(p => seleccionados.has(p.idFirestore) && !pedidoCerrado(p) && p.eliminado !== true);
 }
 
 function tienePermiso(nombre) {
+  if (nombre === "agregarPagos" && ["vendedor", "vendor"].includes(perfilActual?.rol)) return true;
   const permisoExplicito = perfilActual?.permisos?.[nombre];
   if (typeof permisoExplicito === "boolean") return permisoExplicito;
   if (perfilActual?.rol === "admin") return true;
-  return nombre === "agregarPagos" && perfilActual?.rol === "vendedor";
+  return false;
 }
 
 function aplicarPermisos() {
+  if (perfilActual?.rol !== "admin") $("#nuevoEstadoMasivo option[value=CANCELADO]")?.remove();
   const puedePagar = tienePermiso("agregarPagos");
   const puedeCambiar = tienePermiso("cambiarEstado");
   $("#btnPagoMasivo").classList.toggle("hidden", !puedePagar);
@@ -107,25 +112,18 @@ function renderResumenSeleccion() {
 
 function render() {
   const busqueda = normalizar($("#buscadorLista").value);
-  if (!busqueda) {
-    $("#listasProductos").innerHTML = "";
-    $("#instruccionBusqueda").classList.remove("hidden");
-    $("#sinResultadosLista").classList.add("hidden");
-    renderResumenSeleccion();
-    return;
-  }
-  const resultados = pedidos.filter(p => p.eliminado !== true && coincidePedido(p, busqueda));
+  const resultados = pedidos.filter(p => p.eliminado !== true && (!busqueda || coincidePedido(p, busqueda)));
   $("#instruccionBusqueda").classList.add("hidden");
   $("#sinResultadosLista").classList.toggle("hidden", resultados.length > 0);
   $("#listasProductos").innerHTML = resultados.map(pedido => {
-    const finalizado = pedido.estado === "FINALIZADO";
+    const finalizado = pedidoCerrado(pedido);
     const seleccionado = seleccionados.has(pedido.idFirestore) && !finalizado;
     return `<article class="product-group ${finalizado ? "finalized" : ""} ${seleccionado ? "selected" : ""}">
       <header class="group-head">
         <label class="order-select">
           <input class="order-checkbox" type="checkbox" data-id="${escapeHtml(pedido.idFirestore)}" ${seleccionado ? "checked" : ""} ${finalizado ? "disabled" : ""}>
           <span><h2>${escapeHtml(pedido.folio || "Pedido sin folio")}</h2><p>${escapeHtml(pedido.nombreCliente || "Cliente no registrado")} Â· ${escapeHtml(pedido.fechaPedido || "Sin fecha")}</p>
-          <small class="status-badge ${finalizado ? "finalized" : ""}">${escapeHtml(ESTADOS[pedido.estado] || pedido.estado || "Sin estado")}</small></span>
+          <small class="status-badge ${finalizado ? "finalized" : ""}">${escapeHtml(pedido.cancelado === true ? "Cancelado" : ESTADOS[pedido.estado] || pedido.estado || "Sin estado")}</small></span>
         </label>
         <div class="order-money"><span>Total<strong>${moneda(totalAjustado(pedido))}</strong></span><span>Pagado<strong>${moneda(totalPagado(pedido))}</strong></span><span class="pending">Saldo restante<strong>${moneda(saldoPendiente(pedido))}</strong></span></div>
       </header>${tablaProductos(consolidarProductos(pedido.productos || []))}
@@ -183,7 +181,7 @@ async function guardarPagoMasivo(event) {
       const nuevoEstatus = nuevoPagado >= totalAjustado(pedido) - 0.009 ? "PAGADO" : "APARTADO";
       const pago = { id: crypto.randomUUID(), idGrupo, monto: aplicado, metodo, fecha, fechaISO: new Date().toISOString() };
       batch.update(doc(db, "surtidos", pedido.idFirestore), {
-        pagos: arrayUnion(pago), estatusPago: nuevoEstatus, montoApartado: nuevoPagado,
+        pagos: arrayUnion(...(Array.isArray(pedido.pagos) ? [] : pagosPedido(pedido)), pago), estatusPago: nuevoEstatus, montoApartado: nuevoPagado,
         metodoPago: metodo, fechaPago: fecha, actualizadoEn: serverTimestamp(),
         historial: arrayUnion({ tipo: "PAGO_AGREGADO", detalle: `${moneda(aplicado)} por ${metodo === "EFECTIVO" ? "Efectivo" : "Transferencia"} desde selecciÃ³n mÃºltiple`, fechaISO: new Date().toISOString() })
       });
@@ -215,6 +213,7 @@ async function guardarEstadoMasivo(event) {
   if (!tienePermiso("cambiarEstado")) return;
   const lista = pedidosSeleccionadosActivos();
   const nuevoEstado = $("#nuevoEstadoMasivo").value;
+  if (nuevoEstado === "CANCELADO" && perfilActual?.rol !== "admin") return alert("Solo administración puede cancelar pedidos.");
   if (!nuevoEstado) return alert("Selecciona el nuevo estatus.");
   if (nuevoEstado === "FINALIZADO") {
     const pendientes = lista.filter(p => saldoPendiente(p) > 0.009);
@@ -271,16 +270,17 @@ onAuthStateChanged(auth, async user => {
     aplicarPermisos();
     mensaje.classList.add("hidden");
     $("#contenidoReporte").classList.remove("hidden");
-    detenerEscucha = onSnapshot(query(collection(db, "surtidos"), orderBy("creadoEn", "desc")), snapshot => {
-      pedidos = snapshot.docs.map(documento => ({ idFirestore: documento.id, ...documento.data() }));
+    detenerEscucha = onSnapshot(query(collection(db, "surtidos"), where("eliminado", "==", false)), snapshot => {
+      pedidos = snapshot.docs.map(documento => ({ ...documento.data(), idFirestore: documento.id }))
+        .sort((a,b) => (b.creadoEn?.seconds || 0) - (a.creadoEn?.seconds || 0));
       [...seleccionados].forEach(id => {
         const pedido = pedidos.find(item => item.idFirestore === id);
-        if (!pedido || pedido.estado === "FINALIZADO" || pedido.eliminado === true) seleccionados.delete(id);
+        if (!pedido || pedidoCerrado(pedido) || pedido.eliminado === true) seleccionados.delete(id);
       });
       render();
     }, error => {
       console.error(error);
-      mensaje.textContent = "No se pudieron leer los pedidos. Revisa las reglas de Firebase.";
+      mensaje.textContent = `No se pudo consultar surtidos (${error.code || "error de lectura"}). Revisa las reglas de Firebase.`;
       mensaje.classList.remove("hidden"); mensaje.classList.add("error");
     });
   } catch (error) {

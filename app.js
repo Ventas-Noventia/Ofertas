@@ -2,7 +2,7 @@ import { firebaseConfig } from "./firebase-config.js";
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-app.js";
 import {
   getFirestore, collection, addDoc, doc, updateDoc, getDoc, setDoc, onSnapshot,
-  serverTimestamp, query, orderBy, arrayUnion, writeBatch
+  serverTimestamp, query, where, arrayUnion, writeBatch, runTransaction
 } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-firestore.js";
 import {
   getAuth, createUserWithEmailAndPassword,
@@ -111,15 +111,6 @@ function escapeHtml(valor = "") {
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#039;"
   })[c]);
 }
-
-const { data, error } = await supabaseClient
-  .from("inventario_devoluciones")
-  .select("*")
-  .limit(1);
-
-console.log("DATA:", data);
-console.log("ERROR:", error);
-
 
 document.addEventListener("click", event => {
 
@@ -607,6 +598,7 @@ function fechaLocal(valor) {
 }
 
 function fechaPedidoTexto(s) {
+  if (s.fechaPedido && typeof s.fechaPedido !== "string") return fechaLocal(s.fechaPedido);
   if (s.fechaPedido) {
     const [y, m, d] = s.fechaPedido.split("-");
     return `${d}/${m}/${y}`;
@@ -1052,10 +1044,7 @@ function iniciarEscuchaSolicitudesWhatsapp() {
     cancelarEscuchaSolicitudesWhatsapp();
   }
 
-  const consulta = query(
-    collection(db, "solicitudes_whatsapp"),
-    orderBy("fechaCreacion", "desc")
-  );
+  const consulta = collection(db, "solicitudes_whatsapp");
 
   cancelarEscuchaSolicitudesWhatsapp = onSnapshot(
     consulta,
@@ -1081,7 +1070,10 @@ function iniciarEscuchaSolicitudesWhatsapp() {
               : data.ultimaActualizacion || ""
         };
 
-      });
+      }).sort((a, b) => (Date.parse(b.fechaCreacion) || 0) - (Date.parse(a.fechaCreacion) || 0));
+      const estadoWA = $("#estadoSolicitudes");
+      estadoWA.classList.remove("fallo-lectura");
+      estadoWA.textContent = `Solicitudes de WhatsApp · ${solicitudesWhatsapp.length}${snapshot.metadata?.fromCache ? " (datos locales)" : ""}`;
       actualizarFiltrosTrazabilidadWhatsapp();
       renderSolicitudesWhatsapp();
       renderInicioUnificado();
@@ -1095,6 +1087,7 @@ function iniciarEscuchaSolicitudesWhatsapp() {
 
     error => {
 
+      errorLecturaPedidos("#estadoSolicitudes", "solicitudes_whatsapp", error);
       console.error(
         "Error escuchando solicitudes WhatsApp:",
         error
@@ -2129,6 +2122,7 @@ function buscarProductoCatalogo({ enfocarSiguiente = false } = {}) {
   const campoClave = $("#productoClave");
   const clave = limpiarClaveProducto(campoClave.value);
   campoClave.value = clave;
+  if (perfilActual?.rol !== "admin") $("#productoCosto").value = "";
 
   if (!clave) {
     $("#productoNombre").value = "";
@@ -2138,7 +2132,7 @@ function buscarProductoCatalogo({ enfocarSiguiente = false } = {}) {
 
   if (!catalogoCargado) {
     mostrarMensajeProducto(
-      "El catálogo todavía no está disponible. Puedes escribir el nombre manualmente.",
+      "El catálogo todavía no está disponible. Espera la carga o consulta con administración.",
       "warning"
     );
     return null;
@@ -2149,7 +2143,7 @@ function buscarProductoCatalogo({ enfocarSiguiente = false } = {}) {
   if (!producto) {
     $("#productoNombre").value = "";
     mostrarMensajeProducto(
-      "La clave no está en el catálogo. Puedes capturar el nombre manualmente.",
+      "La clave no está en el catálogo. Solo administración puede asignar el precio.",
       "not-found"
     );
     $("#productoNombre").focus();
@@ -2412,12 +2406,31 @@ function transicionesPermitidas(estadoActual) {
     FINALIZADO: [],
     CANCELADO: ["FINALIZADO"]
   };
-  return mapa[estadoActual] || ["EN_PROCESO", "CLASIFICADO", "ENVIADO", "CON_REPARTIDOR", "ENTREGADO", "FINALIZADO", "CANCELADO"];
+  const opciones = mapa[estadoActual] || ["EN_PROCESO", "CLASIFICADO", "ENVIADO", "CON_REPARTIDOR", "ENTREGADO", "FINALIZADO", "CANCELADO"];
+  return opciones.filter(e => e !== "CANCELADO" || perfilActual?.rol === "admin");
+}
+
+function validarPreciosVenta(lineas) {
+  if (perfilActual?.rol === "admin") return true;
+  for (const linea of lineas) {
+    const clave = limpiarClaveProducto(linea.clave || linea.idProducto || "");
+    const precio = catalogoProductos.get(clave)?.costo;
+    if (!catalogoCargado || !precio || Number(linea.costo ?? linea.precio) !== Number(precio)) {
+      alert(`Verifica la clave ${clave || "del producto"}. Ventas requiere un precio vigente del catálogo. Si falta, solicita apoyo a administración.`);
+      return false;
+    }
+  }
+  return true;
 }
 
 function aplicarPermisos() {
   const esAdmin = perfilActual?.rol === "admin";
 
+  for (const id of ["#productoCosto", "#waPrecio"]) {
+    $(id).readOnly = !esAdmin;
+    $(id).title = esAdmin ? "" : "Precio del catálogo · Solo administración puede modificarlo";
+    if (!esAdmin) $(id).placeholder = "Precio de catálogo";
+  }
   document.querySelectorAll("[data-admin-only]").forEach(elemento => {
     elemento.classList.toggle("hidden", !esAdmin);
   });
@@ -2597,12 +2610,153 @@ async function crearUsuarioSistema(event) {
   }
 }
 
+let eliminados = [];
+
+function limpiarArchivo() {
+  eliminados = [];
+  $("#modalEliminados").close();
+  $("#listaEliminados").replaceChildren();
+  $("#btnPrepararPedidos").classList.add("hidden");
+}
+
+function fechaBaja(p) {
+  return p.eliminadoEn?.toDate?.() || new Date(p.eliminadoFechaISO || p.eliminadoEn || "");
+}
+
+function renderEliminados() {
+  const lista = $("#listaEliminados");
+  lista.replaceChildren();
+  if (perfilActual?.rol !== "admin") return;
+  const buscar = normalizarTexto($("#buscarEliminados").value);
+  const registros = eliminados.filter(p => normalizarTexto([
+    p.folio, p.nombreCliente, p.vendedor, p.eliminadoPorNombre, p.motivoEliminacion
+  ].join(" ")).includes(buscar)).sort((a,b) => (fechaBaja(b).getTime() || 0) - (fechaBaja(a).getTime() || 0));
+  $("#conteoEliminados").textContent = registros.length ? registros.length + " pedido(s)" : "Sin pedidos eliminados para mostrar.";
+  for (const p of registros) {
+    const ficha = document.createElement("details");
+    const fecha = fechaBaja(p);
+    const cuando = isNaN(fecha) ? "Fecha no registrada" : fecha.toLocaleString("es-MX");
+    ficha.innerHTML = `<summary>${escapeHtml(p.folio || p.idFirestore)} · ${escapeHtml(p.nombreCliente || "Sin cliente")} · ${moneda(p.total || 0)}
+      <small>${escapeHtml(cuando)} · ${escapeHtml(p.eliminadoPorNombre || p.eliminadoPorUid || "Sin responsable")}</small></summary>`;
+    const detalle = document.createElement("div");
+    ficha.addEventListener("toggle", () => {
+      if (!ficha.open || detalle.childElementCount) return;
+      const linea = texto => {
+        const parrafo = document.createElement("p");
+        parrafo.textContent = texto;
+        detalle.append(parrafo);
+      };
+      linea("Motivo de eliminación · " + (p.motivoEliminacion || "Sin registrar"));
+      linea([p.fechaPedido, p.vendedor, p.ubicacion, esCancelado(p) ? "Cancelado" : textoEstado(p.estado), p.estatusPago].filter(Boolean).join(" · "));
+      linea("Productos");
+      for (const x of p.productos || []) linea(`${x.cantidad || 1} × ${x.clave || ""} ${x.nombre || ""} · ${moneda(x.costo || 0)} c/u`);
+      linea("Pagos");
+      for (const x of pagosPedido(p)) linea([x.fecha, x.metodo, moneda(x.monto)].join(" · "));
+      linea("Historial");
+      for (const x of p.historial || []) linea([x.fechaISO, x.tipo, x.usuarioNombre, x.detalle].filter(Boolean).join(" · "));
+      const datos = document.createElement("details");
+      datos.innerHTML = "<summary>Registro completo</summary><pre></pre>";
+      datos.querySelector("pre").textContent = JSON.stringify(p, null, 2);
+      detalle.append(datos);
+    });
+    ficha.append(detalle);
+    lista.append(ficha);
+  }
+}
+
+$("#btnEliminados").addEventListener("click", () => {
+  if (!asegurarAdministrador()) return;
+  alternarMenuLateral(false);
+  $("#buscarEliminados").value = "";
+  renderEliminados();
+  $("#modalEliminados").showModal();
+});
+$("#buscarEliminados").addEventListener("input", renderEliminados);
+
+// Completar la marca solo cuando la baja se pueda descartar.
+function marcaAnteriorActiva(p) {
+  const valor = p.eliminado;
+  const marca = typeof valor === "string" ? valor.trim().toLowerCase() : valor;
+  return (marca == null || marca === 0 || marca === "false" || marca === "0") &&
+    ![p.eliminadoEn, p.eliminadoFechaISO, p.eliminadoPorUid, p.eliminadoPorNombre,
+      p.motivoEliminacion].some(Boolean) &&
+    !(Array.isArray(p.historial) && p.historial.some(h => h?.tipo === "PEDIDO_ELIMINADO"));
+}
+
+function errorLecturaPedidos(selector, coleccion, error) {
+  const panel = $(selector);
+  const codigo = error.code || "error de lectura";
+  panel.classList.add("fallo-lectura");
+  panel.textContent = `No se pudo consultar ${coleccion} (${codigo}). ` +
+    (codigo === "permission-denied"
+      ? `Revisa las reglas publicadas y el perfil en usuarios. Rol recibido · ${perfilActual?.rol || "sin rol"}. Campo activo · ${perfilActual?.activo ?? "ausente"}.`
+      : "Comprueba tu conexión y vuelve a intentar.");
+  $("#btnRecargarPedidos").classList.remove("hidden");
+}
+
+let preparandoPedidos = false;
+let falloPreparacion = false;
+async function prepararPedidosAnteriores() {
+  if (perfilActual?.rol !== "admin" || preparandoPedidos || falloPreparacion) return;
+  const pendientes = surtidos.filter(marcaAnteriorActiva);
+  if (!pendientes.length) return;
+  preparandoPedidos = true;
+  const aviso = $("#avisoPedidos");
+  aviso.classList.remove("hidden");
+  $("#btnPrepararPedidos").classList.add("hidden");
+  try {
+    for (let i = 0; i < pendientes.length; i += 40) {
+      if (perfilActual?.rol !== "admin") return;
+      aviso.textContent = `Habilitando pedidos anteriores para ventas · ${i} de ${pendientes.length}`;
+      const refs = pendientes.slice(i, i + 40).map(p => doc(db, "surtidos", p.idFirestore));
+      await runTransaction(db, async tx => {
+        const registros = await Promise.all(refs.map(ref => tx.get(ref)));
+        for (const registro of registros) {
+          if (registro.exists() && marcaAnteriorActiva(registro.data())) {
+            tx.update(registro.ref, { eliminado: false });
+          }
+        }
+      });
+    }
+    aviso.textContent = "Sincronización terminada. Comprueba el contador de pedidos habilitados para ventas.";
+  } catch (error) {
+    falloPreparacion = true;
+    console.error(error);
+    aviso.textContent = `Sincronización incompleta (${error.code || error.message}). Revisa las reglas publicadas y pulsa Reintentar sincronización.`;
+    $("#btnPrepararPedidos").classList.toggle("hidden", perfilActual?.rol !== "admin");
+  } finally {
+    preparandoPedidos = false;
+  }
+}
+$("#btnPrepararPedidos").addEventListener("click", () => {
+  if (!asegurarAdministrador()) return;
+  falloPreparacion = false;
+  prepararPedidosAnteriores();
+});
+
 function iniciarEscuchaPedidos() {
   if (cancelarEscuchaSurtidos) cancelarEscuchaSurtidos();
 
-  const q = query(collection(db, "surtidos"), orderBy("creadoEn", "desc"));
+  const admin = perfilActual?.rol === "admin";
+  const base = collection(db, "surtidos");
+  const q = admin ? base : query(base, where("eliminado", "==", false));
   cancelarEscuchaSurtidos = onSnapshot(q, snapshot => {
-    surtidos = snapshot.docs.map(d => ({ idFirestore: d.id, ...d.data() }));
+    const registros = snapshot.docs.map(d => ({ ...d.data(), idFirestore: d.id }));
+    const preparados = registros.filter(p => p.eliminado === false).length;
+    const pendientes = admin ? registros.filter(marcaAnteriorActiva).length : 0;
+    const porRevisar = admin ? registros.filter(p => p.eliminado !== true && p.eliminado !== false && !marcaAnteriorActiva(p)) : [];
+    const estado = $("#estadoConexion");
+    estado.classList.remove("fallo-lectura");
+    estado.textContent = (admin
+      ? `Pedidos habilitados para ventas · ${preparados} de ${preparados + pendientes} · Pendientes de sincronizar · ${pendientes}`
+      : `Pedidos recibidos · ${preparados}`) +
+      (snapshot.metadata?.fromCache ? " (datos locales)" : "") +
+      (porRevisar.length ? ` · Revisar marca de eliminación en Firebase (${porRevisar.length}) · ${porRevisar.slice(0,5).map(p => p.folio || p.idFirestore).join(", ")}` : "");
+    surtidos = registros.filter(p => p.eliminado === false || (admin && marcaAnteriorActiva(p)))
+      .sort((a,b) => (b.creadoEn?.seconds || 0) - (a.creadoEn?.seconds || 0));
+    eliminados = admin ? registros.filter(p => p.eliminado === true) : [];
+    if (admin && pendientes) prepararPedidosAnteriores();
+    if ($("#modalEliminados").open) renderEliminados();
     renderLista();
     renderInicioUnificado();
     renderSolicitudesWhatsapp();
@@ -2614,8 +2768,8 @@ function iniciarEscuchaPedidos() {
       cancelarApartadosVencidos();
     }
   }, error => {
-    $("#estadoConexion").textContent =
-      "Error al leer Firestore. Revisa la configuración, el usuario y las reglas.";
+    limpiarArchivo();
+    errorLecturaPedidos("#estadoConexion", "surtidos", error);
     console.error(error);
   });
 }
@@ -2626,6 +2780,9 @@ async function cerrarSesion() {
 }
 
 onAuthStateChanged(auth, async user => {
+  limpiarArchivo();
+  falloPreparacion = false;
+  $("#avisoPedidos").classList.add("hidden");
   usuarioActual = user;
 
   if (!user) {
@@ -2658,6 +2815,7 @@ onAuthStateChanged(auth, async user => {
     $("#estadoConexion").textContent =
       `Conectado como ${perfilActual.nombre || user.email}. Los cambios se guardan automáticamente.`;
 
+    limpiarFiltrosPedidos();
     iniciarEscuchaPedidos();
     iniciarEscuchaClientes();
     iniciarEscuchaSolicitudesWhatsapp();
@@ -2670,7 +2828,7 @@ onAuthStateChanged(auth, async user => {
   }
 });
 function pedidoPagadoPendienteEnvio(s) {
-  return s.eliminado !== true &&
+  return s.eliminado !== true && !esCancelado(s) &&
     s.tipoOperacion !== "VR" &&
     s.estado !== "FINALIZADO" &&
     !["ENVIADO", "CON_REPARTIDOR", "ENTREGADO"].includes(s.estado) &&
@@ -2728,7 +2886,7 @@ function renderLista() {
 
     return (!filtroCanal || (filtroCanal === "WHATSAPP" ? esPedidoCanalWhatsapp(s) : !esPedidoCanalWhatsapp(s))) &&
       (!texto || contenido.includes(texto)) &&
-      (!filtro || s.estado === filtro) &&
+      (!filtro || (esCancelado(s) ? filtro === "CANCELADO" : s.estado === filtro)) &&
       coincidePago &&
       coincideMetodo &&
       coincideDevolucion;
@@ -2750,10 +2908,10 @@ function renderLista() {
     nodo.querySelector(".card-id").textContent = s.folio || "Sin folio";
     const status = nodo.querySelector(".status");
     status.textContent =
-      s.estado === "FINALIZADO" && s.cancelado
-        ? "Finalizado · Cancelado"
+      esCancelado(s)
+        ? (s.estado === "FINALIZADO" ? "Finalizado · Cancelado" : "Cancelado")
         : textoEstado(s.estado);
-    status.classList.add(s.estado || "EN_PROCESO");
+    status.classList.add(esCancelado(s) ? "CANCELADO" : String(s.estado || "EN_PROCESO").replace(/\s+/g, "_"));
     nodo.querySelector(".card-client").textContent = s.nombreCliente || "Cliente no registrado";
     nodo.querySelector(".card-date").textContent = `Fecha: ${fechaPedidoTexto(s)}`;
     const tipoOperacionTexto =
@@ -2838,7 +2996,7 @@ function renderLista() {
   $("#totalHoy").textContent = pedidosActivos.filter(hoyMismo).length;
   $("#totalProceso").textContent = pedidosActivos.filter(s => s.estado === "EN_PROCESO").length;
   $("#totalRuta").textContent = pedidosActivos.filter(s => ["CLASIFICADO", "ENVIADO", "CON_REPARTIDOR"].includes(s.estado)).length;
-  $("#totalFinalizados").textContent = pedidosActivos.filter(s => ["ENTREGADO", "FINALIZADO"].includes(s.estado)).length;
+  $("#totalFinalizados").textContent = pedidosActivos.filter(s => !esCancelado(s) && ["ENTREGADO", "FINALIZADO"].includes(s.estado)).length;
 }
 
 
@@ -3033,6 +3191,8 @@ async function guardarEdicionPedido(event) {
     establecerCargaModal($("#modalEditarPedido"), true, "Guardando cambios…");
     await updateDoc(doc(db, "surtidos", pedidoEnEdicion.idFirestore), {
       ...despues,
+      ...(despues.estado !== antes.estado && pedidoEnEdicion.cancelado === true
+        ? { cancelado: despues.estado === "CANCELADO" } : {}),
       subtotalProductosOriginal: resumen.subtotalOriginal,
       subtotalProductos,
       descuentoTotal: resumen.montoDescuento,
@@ -3165,7 +3325,7 @@ function renderProductosNuevo() {
           Clave
           <input
             type="text"
-            data-main-edit-clave
+            data-main-edit-clave ${perfilActual?.rol === "admin" ? "" : "readonly"}
             value="${escapeHtml(p.clave || "")}"
           >
         </label>
@@ -3185,7 +3345,7 @@ function renderProductosNuevo() {
             type="number"
             min="0.01"
             step="0.01"
-            data-main-edit-costo
+            data-main-edit-costo ${perfilActual?.rol === "admin" ? "" : "readonly"}
             value="${Number(p.costo || 0)}"
           >
         </label>
@@ -3407,6 +3567,7 @@ function agregarProducto(opciones = {}) {
       Number($("#productoCosto").value);
   }
 
+  if (!validarPreciosVenta([datos])) return false;
   if (!validarCapturaProductoPrincipal(datos)) {
     return false;
   }
@@ -3689,7 +3850,7 @@ function validarPedido() {
 }
 
 async function guardarPedido(imprimir) {
-  if (!validarPedido()) return;
+  if (!validarPedido() || !validarPreciosVenta(productosNuevo)) return;
 
   const tipoOperacion = $("#tipoOperacion").value;
   const estatusPago = $("#estatusPago").value;
@@ -3758,6 +3919,7 @@ async function guardarPedido(imprimir) {
     total,
     ...(montoRecibido > 0 ? { montoRecibido, cambioEntregado } : {}),
     estado,
+    eliminado: false,
     creadoPorUid: usuarioActual?.uid || "",
     creadoPorNombre: perfilActual?.nombre || usuarioActual?.email || "",
     creadoPorRol: perfilActual?.rol || "",
@@ -3833,8 +3995,8 @@ function abrirDetalle(s) {
               : "Anterior"
       }</strong></div>
       <div><small>Estado</small><strong>${
-        s.estado === "FINALIZADO" && s.cancelado
-          ? "Finalizado · Cancelado"
+        esCancelado(s)
+          ? (s.estado === "FINALIZADO" ? "Finalizado · Cancelado" : "Cancelado")
           : textoEstado(s.estado)
       }</strong></div>
       <div><small>Pago</small><strong>${textoPago(s.estatusPago)}</strong></div>
@@ -3875,11 +4037,11 @@ function abrirDetalle(s) {
   `;
 
   const panelActualizarEstado = $("#panelActualizarEstado");
-  panelActualizarEstado.classList.toggle("hidden", s.estado === "FINALIZADO");
+  panelActualizarEstado.classList.toggle("hidden", s.estado === "FINALIZADO" || (esCancelado(s) && perfilActual?.rol !== "admin"));
 
   const selector = $("#cambiarEstado");
   selector.innerHTML = "";
-  const permitidos = transicionesPermitidas(s.estado);
+  const permitidos = esCancelado(s) && perfilActual?.rol !== "admin" ? [] : transicionesPermitidas(s.estado);
   if (!permitidos.length) {
     selector.innerHTML = `<option value="">Sin cambios disponibles</option>`;
     $("#btnCambiarEstado").disabled = true;
@@ -3960,7 +4122,9 @@ function actualizarConfirmacionInventarioPorEstado() {
 async function cambiarEstado() {
   if (!surtidoActual) return;
   const nuevoEstado = $("#cambiarEstado").value;
-  if (!nuevoEstado) return;
+  if (esCancelado(surtidoActual) && perfilActual?.rol !== "admin") return;
+  if (!transicionesPermitidas(surtidoActual.estado).includes(nuevoEstado)) return;
+  if (nuevoEstado === "CANCELADO" && !asegurarAdministrador()) return;
 
   const cancelacionPorVencimiento =
     surtidoActual.motivoCancelacion === "APARTADO_VENCIDO";
@@ -4025,31 +4189,33 @@ async function cambiarEstado() {
   try {
     await updateDoc(doc(db, "surtidos", surtidoActual.idFirestore), {
       estado: estadoGuardado,
-      cancelado: esCancelacion ? true : surtidoActual.cancelado || false,
-      motivoCancelacion:
-        esCancelacion
-          ? (surtidoActual.motivoCancelacion || "CANCELACION_MANUAL")
-          : surtidoActual.motivoCancelacion || "",
-      fechaCancelacion:
-        esCancelacion
-          ? fechaSoloDia()
-          : surtidoActual.fechaCancelacion || "",
-      reversoCajaCancelacion:
-        esCancelacion
-          ? dineroAportadoCancelacion > 0
-          : surtidoActual.reversoCajaCancelacion || false,
-      saldoFavorCancelacion:
-        esCancelacion
-          ? dineroAportadoCancelacion
-          : Number(surtidoActual.saldoFavorCancelacion || 0),
-      productosRegresadosInventario:
-        nuevoEstado === "FINALIZADO" && cancelacionPorVencimiento
-          ? true
-          : surtidoActual.productosRegresadosInventario || false,
-      devolucionInventarioPendiente:
-        nuevoEstado === "FINALIZADO" && cancelacionPorVencimiento
-          ? false
-          : surtidoActual.devolucionInventarioPendiente ?? false,
+      ...(esCancelacion || cancelacionPorVencimiento ? {
+        cancelado: esCancelacion ? true : surtidoActual.cancelado || false,
+        motivoCancelacion:
+          esCancelacion
+            ? (surtidoActual.motivoCancelacion || "CANCELACION_MANUAL")
+            : surtidoActual.motivoCancelacion || "",
+        fechaCancelacion:
+          esCancelacion
+            ? fechaSoloDia()
+            : surtidoActual.fechaCancelacion || "",
+        reversoCajaCancelacion:
+          esCancelacion
+            ? dineroAportadoCancelacion > 0
+            : surtidoActual.reversoCajaCancelacion || false,
+        saldoFavorCancelacion:
+          esCancelacion
+            ? dineroAportadoCancelacion
+            : Number(surtidoActual.saldoFavorCancelacion || 0),
+        productosRegresadosInventario:
+          nuevoEstado === "FINALIZADO" && cancelacionPorVencimiento
+            ? true
+            : surtidoActual.productosRegresadosInventario || false,
+        devolucionInventarioPendiente:
+          nuevoEstado === "FINALIZADO" && cancelacionPorVencimiento
+            ? false
+            : surtidoActual.devolucionInventarioPendiente ?? false
+      } : {}),
       actualizadoEn: serverTimestamp(),
       finalizadoEn:
         estadoGuardado === "FINALIZADO"
@@ -4247,7 +4413,12 @@ function actualizarResumenModalPago(pedido) {
 async function guardarNuevoPago(event) {
   event.preventDefault();
   if (!surtidoActual) return;
-
+  const vigente = surtidos.find(p => p.idFirestore === surtidoActual.idFirestore);
+  if (!vigente || esCancelado(vigente) || vigente.estado === "FINALIZADO") {
+    alert("El pedido ya no admite pagos.");
+    return;
+  }
+  surtidoActual = vigente;
   const monto = Number($("#nuevoMontoPago").value);
   const metodo = $("#nuevoMetodoPago").value;
   const saldo = saldoPendiente(surtidoActual);
@@ -4281,7 +4452,7 @@ async function guardarNuevoPago(event) {
 
   try {
     await updateDoc(doc(db, "surtidos", surtidoActual.idFirestore), {
-      pagos: arrayUnion(pago),
+      pagos: arrayUnion(...(Array.isArray(surtidoActual.pagos) ? [] : pagosPedido(surtidoActual)), pago),
       estatusPago: nuevoEstatusPago,
       montoApartado: nuevoTotalPagado,
       metodoPago: metodo,
@@ -4796,7 +4967,7 @@ function renderSolicitudesWhatsapp() {
       item.grupo,
       item.responsable
     ].filter(Boolean).join(" ").toLowerCase();
-    return (!search || texto.includes(search)) && (status === "todos" || item.estado === status);
+    return (!search || texto.includes(search)) && (status === "todos" || (esCancelado(item) ? "cancelado" : normalizarEstadoWhatsapp(item.estado)) === status);
   });
 
   container.innerHTML = filtradas.length ? filtradas.map(item => {
@@ -5174,6 +5345,7 @@ function pedidosSurtidosWhatsapp() {
   return surtidos.filter(p => p.eliminado !== true && esPedidoCanalWhatsapp(p));
 }
 function estadoCanalWhatsapp(p) {
+  if (esCancelado(p)) return "cancelado";
   return normalizarEstadoWhatsapp(p.estadoWhatsapp || (p.estado === "FINALIZADO" ? "finalizado" : p.estado === "CANCELADO" ? "cancelado" : "confirmar"));
 }
 function tarjetaCanalWhatsapp(p) {
@@ -5241,7 +5413,7 @@ function actualizarVistaSurtidosWhatsapp() {
   }
 }
 function actualizarKanbanSurtidosWhatsapp() {
-  const columnas = {confirmar:"waColumnConfirmar",pendiente_preparacion:"waColumnPendiente",preparado:"waColumnPreparado",listo:"waColumnListo",finalizado:"waColumnFinalizado"};
+  const columnas = {confirmar:"waColumnConfirmar",pendiente_preparacion:"waColumnPendiente",preparado:"waColumnPreparado",listo:"waColumnListo",finalizado:"waColumnFinalizado",cancelado:"waColumnCancelado"};
   const buscar = normalizarTexto($("#waSearch")?.value || "");
   for (const p of pedidosSurtidosWhatsapp().sort((a,b)=>fechaOrdenKanbanInicio(b)-fechaOrdenKanbanInicio(a))) {
     const columna = document.getElementById(columnas[estadoCanalWhatsapp(p)]);
@@ -5266,7 +5438,12 @@ function textoBusquedaKanbanInicio(item) {
 }
 
 const estadosInicio = ["En proceso", "En ruta / preparación", "Entregado", "Finalizado", "Cancelado"];
+function esCancelado(p) {
+  return p.cancelado === true || [p.estado, p.estadoWhatsapp].some(valor =>
+    ["CANCELADO", "CANCELADA"].includes(String(valor || "").trim().toUpperCase()));
+}
 function estadoColumnaInicio(item) {
+  if (esCancelado(item)) return 4;
   const e = String(esPedidoCanalWhatsapp(item) ? estadoCanalWhatsapp(item) : item.estado || "").toUpperCase();
   if (["CANCELADO", "CANCELADA"].includes(e)) return 4;
   if (["FINALIZADO", "FINALIZADA"].includes(e)) return 3;
@@ -5300,13 +5477,19 @@ function tarjetaInicio(item) {
   const wa = item.origenInicio === "WHATSAPP";
   const folio = wa ? item.referencia : item.folio;
   const cliente = wa ? item.cliente : item.nombreCliente;
-  const estado = wa || esPedidoCanalWhatsapp(item) ? (ESTADOS_WHATSAPP_LABELS[wa ? normalizarEstadoWhatsapp(item.estado) : estadoCanalWhatsapp(item)] || item.estado) : textoEstado(item.estado);
+  const estado = esCancelado(item) ? "Cancelado" : wa || esPedidoCanalWhatsapp(item) ? (ESTADOS_WHATSAPP_LABELS[wa ? normalizarEstadoWhatsapp(item.estado) : estadoCanalWhatsapp(item)] || item.estado) : textoEstado(item.estado);
   const productos = (item.productos || []).map(p => `${p.cantidad || 1} × ${p.nombre || p.descripcion || p.clave || "Producto"}`).join(", ");
   const el = document.createElement("article");
   el.className = "inicio-pedido-card";
   el.innerHTML = `<div class="inicio-pedido-head"><strong>${escapeHtml(folio || "Sin folio")}</strong>${wa || esPedidoCanalWhatsapp(item) ? `<span class="inicio-origen wa"><i class="fa-brands fa-whatsapp"></i> WhatsApp</span>` : ""}</div><p>${escapeHtml(cliente || "Sin cliente")}</p><small>${escapeHtml(estado || "Sin estado")} · ${escapeHtml(item.vendedor || "Sin vendedor")}</small><p class="inicio-productos">${escapeHtml(productos || "Sin productos")}</p><button type="button" class="secondary">${wa ? "Abrir en WhatsApp" : "Ver pedido"}</button>`;
   el.querySelector("button").addEventListener("click", () => {
-    if (wa) { mostrarVistaWhatsapp(); return; }
+    if (wa) {
+      $("#waStatusFilter").value = esCancelado(item) ? "cancelado" : "todos";
+      $("#waSearch").value = item.referencia || "";
+      mostrarVistaWhatsapp();
+      $("#btnWaVistaLista").click();
+      return;
+    }
     abrirDetalle(surtidos.find(p => p.idFirestore === item.idFirestore) || item);
   });
   if (!wa && esPedidoCanalWhatsapp(item)) {
@@ -5340,6 +5523,9 @@ function renderInicioUnificado() {
   const listaNormal = $("#listaSurtidos");
   if (!kanban || !listaNormal) return;
   const modoKanban = vistaInicioActual === "kanban";
+  const total = surtidos.length + solicitudesWhatsapp.length;
+  const cantidad = pedidosInicioUnificados().length;
+  $("#estadoFiltros").textContent = cantidad < total ? `Filtros aplicados · ${cantidad} de ${total} resultados` : "";
   kanban.classList.toggle("hidden", !modoKanban);
   listaNormal.classList.toggle("hidden", modoKanban);
   $("#sinResultados")?.classList.toggle("hidden", modoKanban);
@@ -5361,6 +5547,7 @@ function renderInicioUnificado() {
   kanban.replaceChildren();
   const pedidos = pedidosInicioUnificados();
   estadosInicio.forEach((nombre, indice) => {
+    if ($("#filtroEstado").value === "CANCELADO" && indice !== 4) return;
     const columna = document.createElement("section");
     columna.className = `inicio-kanban-columna inicio-kanban-estado-${indice}`;
     const items = pedidos.filter(p => estadoColumnaInicio(p) === indice)
@@ -5528,6 +5715,24 @@ $("#tipoDescuento").addEventListener("change", actualizarModoDescuentoNuevo);
 $("#descuentoGeneral").addEventListener("input", actualizarTotalNuevo);
 $("#editarTipoDescuento").addEventListener("change", actualizarModoDescuentoEdicion);
 $("#editarDescuentoGeneral").addEventListener("input", actualizarTotalEdicion);
+function limpiarFiltrosPedidos() {
+  filtroPagadosPendientesActivo = false;
+  busquedasColumnasInicio.clear();
+  for (const id of ["buscador", "filtroEstado", "filtroPago", "filtroMetodo", "filtroCanalVenta", "filtroDevolucion"]) {
+    $("#" + id).value = "";
+  }
+}
+function mostrarTodosPedidos() {
+  mostrarVistaPedidos();
+  limpiarFiltrosPedidos();
+  renderLista();
+}
+$("#btnTodosPedidos").addEventListener("click", mostrarTodosPedidos);
+$("#btnListaPedidos").addEventListener("click", () => {
+  mostrarTodosPedidos();
+  $("#buscador").scrollIntoView({behavior:"smooth", block:"start"});
+});
+$("#btnRecargarPedidos").addEventListener("click", () => window.location.reload());
 function aplicarFiltroManual() {
   filtroPagadosPendientesActivo = false;
   renderLista();
@@ -6550,7 +6755,12 @@ function obtenerTextoTiempoWhatsapp(minutos) {
 
 function renderKanbanWhatsapp() {
 
+  const filtro = $("#waStatusFilter").value;
+  const soloCancelados = filtro === "cancelado";
+  $("#waCancelados").classList.toggle("hidden", !soloCancelados);
+  $("#waVistaKanban .whatsapp-kanban").classList.toggle("hidden", soloCancelados);
   const columnas = {
+    cancelado: $("#waColumnCancelado"),
     confirmar: $("#waColumnConfirmar"),
     pendiente_preparacion: $("#waColumnPendiente"),
     preparado: $("#waColumnPreparado"),
@@ -6570,13 +6780,9 @@ function renderKanbanWhatsapp() {
 const solicitudesFiltradas =
   solicitudesWhatsapp.filter(item => {
 
-    // Los cancelados no pertenecen al flujo Kanban.
-if (
-  normalizarEstadoWhatsapp(item.estado) ===
-  "cancelado"
-) {
-  return false;
-}
+    const estado = esCancelado(item) ? "cancelado" : normalizarEstadoWhatsapp(item.estado);
+    if (filtro !== "todos" && estado !== filtro) return false;
+    if (estado === "cancelado" && !soloCancelados) return false;
 
     const coincideBusqueda =
       !search ||
@@ -6598,8 +6804,7 @@ if (
 
   solicitudesFiltradas.forEach(item => {
 
-    const estadoNormalizado =
-  normalizarEstadoWhatsapp(item.estado);
+    const estadoNormalizado = esCancelado(item) ? "cancelado" : normalizarEstadoWhatsapp(item.estado);
 
 const columna =
   columnas[estadoNormalizado];
@@ -6629,6 +6834,7 @@ if (!columna) {
   actualizarContadoresKanbanWhatsapp();
   configurarInteraccionesKanbanWhatsapp();
   actualizarKanbanSurtidosWhatsapp();
+  if (soloCancelados && !columnas.cancelado.children.length) columnas.cancelado.textContent = "Sin pedidos cancelados.";
   for (const [estado, id] of Object.entries({confirmar:"waKanbanCountConfirmar", pendiente_preparacion:"waKanbanCountPendiente", preparado:"waKanbanCountPreparado", listo:"waKanbanCountListo", finalizado:"waKanbanCountFinalizado"})) {
     const el = document.getElementById(id);
     if (el) el.textContent = Number(el.textContent || 0) + pedidosSurtidosWhatsapp().filter(p => estadoCanalWhatsapp(p) === estado).length;
@@ -6686,7 +6892,7 @@ function normalizarEstadoWhatsapp(estado = "") {
 }
 
 function solicitudWhatsappEstaCancelada(solicitud) {
-  return normalizarEstadoWhatsapp(solicitud?.estado) === "cancelado";
+  return esCancelado(solicitud || {}) || normalizarEstadoWhatsapp(solicitud?.estado) === "cancelado";
 }
 
 function esAdministradorWhatsapp() {
@@ -6965,12 +7171,13 @@ function buscarProductoCatalogoWhatsapp({
       $(idCampo)?.value
     );
 
+  if (!edicion && perfilActual?.rol !== "admin") $(precioCampo).value = "";
   if (!clave) return null;
 
   if (!catalogoCargado) {
     mostrarMensajeProductoWhatsapp(
       idCampo,
-      "Catálogo no disponible. Captura el producto manualmente.",
+      "Catálogo no disponible. Espera la carga o consulta con administración.",
       "warning"
     );
 
@@ -7189,7 +7396,7 @@ function renderProductosWhatsappNueva() {
                     <label>
                       ID
                       <input
-                        data-wa-inline-id
+                        data-wa-inline-id ${perfilActual?.rol === "admin" ? "" : "readonly"}
                         type="text"
                         value="${escapeHtml(producto.idProducto || producto.clave || "")}"
                       >
@@ -7207,7 +7414,7 @@ function renderProductosWhatsappNueva() {
                     <label>
                       Precio
                       <input
-                        data-wa-inline-precio
+                        data-wa-inline-precio ${perfilActual?.rol === "admin" ? "" : "readonly"}
                         type="number"
                         min="0.01"
                         step="0.01"
@@ -7531,6 +7738,7 @@ function agregarProductoWhatsappNueva(
     return false;
   }
 
+  if (!validarPreciosVenta([{idProducto, precio}])) return false;
   if (
     !validarCapturaWhatsapp({
       idProducto,
@@ -9967,6 +10175,7 @@ document
       return;
     }
 
+    if (!validarPreciosVenta(productosWhatsappNueva)) return;
     if (!productosWhatsappNueva.length) {
       alert(
         "Agrega por lo menos un producto."
@@ -10432,4 +10641,4 @@ document
   });
 
 // Filtro de canal integrado al panel principal.
-document.getElementById("filtroCanalVenta")?.addEventListener("change", () => renderLista());
+document.getElementById("filtroCanalVenta")?.addEventListener("change", aplicarFiltroManual);
